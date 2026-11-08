@@ -62,8 +62,10 @@ if ($SshHost -notmatch '^(?!-)[A-Za-z0-9_.@-]+$') {
 # 'claude-vps-evil', and ':7890' must not match ':78901'. The forward must be
 # the value of -L, and the host alias must be the final argument (how Start-Tunnel
 # invokes ssh); this rejects -F path\claude-vps\... and ProxyJump=claude-vps.
+# Accept both '-L value' and '"-L" "value"': the latter is what older versions
+# produced when ConvertTo-ArgLine quoted every token.
 $HostTokenPattern = '(?:^|\s)"?' + [regex]::Escape($SshHost) + '"?\s*$'
-$ForwardPattern   = '-L\s+"?' + [regex]::Escape($Forward) + '"?(\s|$)'
+$ForwardPattern   = '(?:^|\s)"?-L"?\s+"?' + [regex]::Escape($Forward) + '"?(\s|$)'
 
 # Resolve ssh.exe to an absolute path: CreateProcess searches the current
 # directory first, so a planted ssh.exe could otherwise win.
@@ -115,9 +117,23 @@ function Assert-TunnelOwner {
 }
 
 function ConvertTo-ArgLine([string[]]$items) {
-    # Start-Process joins arguments with spaces without quoting. Quote every
-    # element so values containing spaces or option-like text stay one argv.
-    ($items | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
+    # Start-Process joins arguments with spaces. Quote only elements that need
+    # it: quoting switches such as -N/-L/-o changes the raw CommandLine that
+    # Assert-TunnelOwner reads back, so those tokens must stay unquoted.
+    ($items | ForEach-Object {
+        if ($_ -match '[\s"]') {
+            '"' + ($_ -replace '"', '\"') + '"'
+        } else {
+            $_
+        }
+    }) -join ' '
+}
+
+# Guard against the serializer and the owner-check regex drifting apart again.
+$argLineSelfTest = ConvertTo-ArgLine @('-N', '-L', $Forward, $SshHost)
+if ($argLineSelfTest -notmatch $ForwardPattern -or
+    $argLineSelfTest -notmatch $HostTokenPattern) {
+    throw 'Internal error: owner-check patterns do not match the launcher command line.'
 }
 
 function Start-Tunnel {
