@@ -158,11 +158,19 @@ Host claude-vps
 测试转发是否真的工作（以下命令在**本机**执行，这一步比 `ssh` 是否登录成功更有意义）：
 
 ```powershell
-ssh -f -N -L 127.0.0.1:7891:127.0.0.1:7890 claude-vps   # -f: 认证后转后台，不阻塞
+ssh -N -L 127.0.0.1:7891:127.0.0.1:7890 claude-vps   # 占住当前终端；Ctrl+C 结束
 curl.exe -s --noproxy= -x http://127.0.0.1:7891 https://ipwho.is/
 ```
 
 返回的 `ip` 必须等于 `YOUR_VPS_IP`。不等就说明流量没走隧道（常见原因：本机还有 TUN 类客户端劫持了到 VPS 的连接，见 [`../docs/troubleshooting.md`](../docs/troubleshooting.md) 第 5 条）。
+
+不要在测试命令里加 `-f` 转后台：`start-claude-egress.ps1` 的属主检查只接受 `-N -L <精确转发> (-o <白名单选项>)* <主机别名>` 这一种形态，带 `-f` 的残留隧道会被拒绝。如果已经用 `-f` 起过，先清理：
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match '7891' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId }
+```
 
 ---
 

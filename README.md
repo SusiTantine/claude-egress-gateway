@@ -37,7 +37,7 @@
 | 保证 | 不保证 |
 |---|---|
 | 启动前经代理实测出口 IP，并与 `-ExpectedIp` / `expected_ip` 比对 | 整机所有流量。IDE 插件、其它终端里已开的 `claude`、你自己平时用的浏览器都不在范围内 |
-| 监听 `7891` 的进程必须是绝对路径的系统 `ssh.exe`，`-L` 值与期望转发完全一致，且主机别名是最后一个参数 | 上述进程的 HTTP/HTTPS 仍有例外：git-over-SSH、部分 MCP server，以及自带网络栈或显式绕过代理的工具；git HTTPS 远端与 npm/npx/uvx 通常继承 `HTTPS_PROXY` |
+| 监听 `7891` 的进程必须是绝对路径的系统 `ssh.exe`，且命令行分词后只有 `-N`、`-L <精确转发值>`、白名单内的 `-o` 和末尾主机别名——多出 `-F`/`-J`/`-o ProxyCommand` 等任何参数都拒绝（该检查只约束命令行；ssh 仍会读取 `~/.ssh/config` 与环境变量） | 上述进程的 HTTP/HTTPS 仍有例外：git-over-SSH、部分 MCP server，以及自带网络栈或显式绕过代理的工具；git HTTPS 远端与 npm/npx/uvx 通常继承 `HTTPS_PROXY` |
 | 任一检查失败即中止；CLI 没有直连回退，浏览器不使用 PAC | UDP、ICMP、IPv6。WebRTC 直接发 UDP，HTTP 代理管不到 |
 | 浏览器使用单一 `proxy.server`（无 PAC、无候选），loopback 始终绕过代理；Chrome 启动后再由 Chrome 自己复核出口 IP | 企业代理策略/扩展仍可能覆盖 `--proxy-server`；启动后复核会中止，但无法阻止策略本身存在。也不保证绕过平台风控，或让机房 IP 变得"像住宅" |
 | VPS 只开放 TCP 22，代理端口不对外监听 | 本机已有权限的攻击者。`7891` 默认无认证 |
@@ -132,6 +132,8 @@ python browser\launch.py --config config.local.json --profile claude
 ```
 
 细节见 [`browser/README.md`](browser/README.md)。`config.local.json` 已被 `.gitignore` 排除。`fail_closed: true` 且 `expected_ip` 为空时会拒绝启动，同样是故意的；把它设成 `false` 会关闭代理可达性、出口 IP 和启动后 Chrome 复核这三道检查，并允许覆盖代理的启动参数——这是显式的降级，不建议。
+
+`proxy.server` 不要写成 `http://user:pass@host:port`。Patchright 在把代理配置交给 Chrome 之前会剥掉 userinfo（只保留 `协议//主机`），所以凭据不会出现在 `--proxy-server` 里，但会被静默丢弃、认证必然失败；启动器因此在配置校验和 `--proxy-server` 覆盖之后各查一次，遇到这种写法直接拒绝。需要认证时用 `proxy.username` / `proxy.password`，或由编排脚本传入 `-ProxyUser` / `-ProxyPassword`——注意后两个参数本身会出现在 `powershell.exe` 的命令行里，同用户的进程可见；它们的值不会传给 `claude`。`browser_args` 里出现 `--no-sandbox`、`--ignore-certificate-errors`、`--load-extension`、`--single-process` 等削弱隔离的开关时，启动器会直接拒绝；`--disable-features` 和 `--disable-blink-features` 还会按取值检查。完整清单见 [`docs/security.md`](docs/security.md) 第 8 节。
 
 也可以用编排脚本一次完成隧道检查与浏览器启动：
 

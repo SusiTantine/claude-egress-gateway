@@ -71,7 +71,7 @@
 | `claude` | 本机 | Claude Code CLI，读取 `HTTPS_PROXY` | 代理不可用则请求失败 |
 | `browser/launch.py` | 本机 | 用 Patchright 启动真实 Chrome，使用编排脚本传入的 `proxy.server`，持久化 profile | 代理探测失败 `sys.exit(2)` |
 | `scripts/start-claude-egress.ps1` | 本机 | 编排：起隧道、校验端口/出口 IP/API、注入环境变量、拉起 CLI 或浏览器 | 任一校验不过即 `throw`，不降级 |
-| `scripts/watch-tunnel.ps1` | 本机 | 每 20 秒检查端口与属主（绝对路径 `ssh.exe`、完整 `-L` 值、末尾主机别名），掉了就重建隧道 | 重建失败则下一轮重试；非期望的监听者只告警、不触碰 |
+| `scripts/watch-tunnel.ps1` | 本机 | 每 20 秒检查端口与属主（绝对路径 `ssh.exe`、命令行分词后只允许 `-N`/`-L <精确值>`/白名单 `-o`/末尾主机别名），掉了就重建隧道 | 重建失败则下一轮重试；非期望的监听者只告警、不触碰 |
 | `ssh.exe` | 本机 | `-N -L` 本地转发，把 `127.0.0.1:7891` 映射到 VPS 的 `127.0.0.1:7890` | `ExitOnForwardFailure=yes` 让它直接退出而不是半可用 |
 | `sshd` | VPS | 接受 SSH、执行本地转发 | 隧道断开，端口消失 |
 | `sing-box` | VPS | `mixed` inbound 接收 HTTP/SOCKS，`direct` 出站 | 端口不监听，转发连接被拒 |
@@ -158,10 +158,12 @@
 | # | 检查 | 判据 | 失败动作 |
 |---|---|---|---|
 | 1 | 本地端口 | 尝试拉起后 `127.0.0.1:7891` 处于 Listen | `throw`，不启动任何东西 |
-| 1b | **端口属主** | 监听进程是绝对路径的系统 `ssh.exe`，`-L` 值与期望转发完全一致，且主机别名是最后一个参数 | `throw`；识别不到属主也 `throw`，除非显式 `-AllowUnknownOwner` |
+| 1b | **端口属主** | 监听进程是绝对路径的系统 `ssh.exe`；命令行分词后只允许 `-N`、`-L <精确转发值>`、白名单内的 `-o`、末尾主机别名 | `throw`；识别不到属主也 `throw`，除非显式 `-AllowUnknownOwner` |
 | 2 | 出口 IP | 经代理测得的 IP 等于 `-ExpectedIp`；未钉扎则拒绝启动 | `throw`（`-CheckOnly` + `-AllowUnpinned` 除外） |
 | 3 | API 可达 | `api.anthropic.com/v1/messages` 返回任意 HTTP 状态 | `000` 或 curl 失败则 `throw` |
 | 4 | 浏览器侧（`fail_closed: true`） | 端口可达 **且** 经代理测得的出口 IP 等于 `expected_ip`；Chrome 启动后再由 Chrome 自己实测一次 | `sys.exit(2)` |
+
+属主检查只约束**命令行**。ssh 仍会读取 `~/.ssh/config`（含 `Include`、`Match exec`）以及 `USERPROFILE` / `HOME` 环境变量，这些不在 `Win32_Process.CommandLine` 里。能改写这些位置的人已经拥有你的用户权限，不在本项目的威胁模型内；检查要挡住的是"端口上恰好有个形似隧道的其他进程"。
 
 这五道检查的共同点是：默认**没有"继续但降级"的分支**。任何一道不过，进程就结束；两个 `-Allow*` 开关和浏览器的 `fail_closed: false` 是显式、可审计的例外，不是默认行为。
 
@@ -269,7 +271,8 @@ sing-box 配置节选（示意；示例按 1.14.x 语法编写，部署前请先
       { "ip_is_private": true, "action": "reject" },
       { "ip_cidr": ["0.0.0.0/8", "127.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16",
                     "192.0.0.0/24", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
-                    "::1/128", "fe80::/10", "fc00::/7", "::ffff:0:0/96"], "action": "reject" },
+                    "::1/128", "fe80::/10", "fc00::/7", "::ffff:0:0/96",
+                    "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16"], "action": "reject" },
       { "domain_suffix": ["localhost", "local", "localdomain", "localtest.me", "nip.io",
                           "sslip.io", "xip.io", "internal", "instance-data", "svc"], "action": "reject" }
     ]
@@ -289,7 +292,9 @@ net.core.default_qdisc = fq
 应用后必须重建已有 SSH 隧道，否则老连接仍是 cubic：
 
 ```powershell
-# 只杀掉带这条完整 -L 转发的 ssh，不要误伤其他 SSH 会话
+# 清理旧隧道用：按完整 -L 转发值匹配，避免误伤其他 SSH 会话。
+# 这只是运维便捷命令；属主检查（security.md 第 2 节）用的是更严格的
+# 参数白名单，两者目的不同，不要把这个正则当成安全检查。
 $forward = '127.0.0.1:7891:127.0.0.1:7890'
 $pattern = '(?<![0-9.])' + [regex]::Escape($forward) + '(?![0-9])'
 Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" |

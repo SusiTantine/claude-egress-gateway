@@ -18,6 +18,7 @@ import argparse
 import ipaddress
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -46,16 +47,134 @@ BANNED_PROXY_ARGS = {
 }
 
 # Switches that weaken the launcher's guarantees no matter how fail_closed is set.
+# Grouped by what they break; `switch_name` normalizes spelling, so `-x`, `/x`
+# and `--x=value` all hit the same entry.
 BANNED_SECURITY_ARGS = {
+    # sandbox / process isolation
     "--no-sandbox",
     "--disable-setuid-sandbox",
+    "--disable-gpu-sandbox",
+    "--single-process",
+    "--in-process-gpu",
+    "--no-zygote",
+    "--disable-site-isolation-trials",
+    # TLS / mixed content
+    "--ignore-certificate-errors",
+    "--ignore-certificate-errors-spki-list",
+    "--ignore-ssl-errors",
+    "--allow-running-insecure-content",
+    "--allow-insecure-localhost",
+    "--ssl-version-min",
+    "--ssl-version-max",
+    "--cipher-suite-blacklist",
+    # same-origin enforcement
     "--disable-web-security",
+    "--allow-file-access-from-files",
+    # code injection
+    "--load-extension",
+    "--load-component-extension",
+    "--disable-extensions-except",
+    "--extensions-on-chrome-urls",
+    # debugging / introspection
     "--remote-debugging-port",
     "--remote-debugging-address",
     "--remote-debugging-pipe",
+    "--remote-allow-origins",
+    # network path
     "--host-resolver-rules",
     "--user-data-dir",
 }
+
+# Features whose removal via --disable-features re-opens a hole. Compared after
+# stripping '-' and '_' and lowercasing, because Chromium accepts both
+# `IsolateOrigins` and `isolate-origins`. An innocent
+# `--disable-features=Translate` still passes.
+BANNED_FEATURES = {
+    "isolateorigins",
+    "isolateoriginsfortesting",
+    "originkeyedprocessesbydefault",
+    "siteperprocess",
+    "strictoriginisolation",
+    "crossoriginopenerpolicy",
+    "crossoriginembedderpolicy",
+    "documentisolationpolicy",
+    "localnetworkaccesschecks",
+    "sandboxediframesarecrossorigin",
+}
+
+# --disable-blink-features is the Blink-level twin of --disable-features and is
+# checked by value for the same reason. Patchright passes
+# `--disable-blink-features=AutomationControlled` itself and user args are
+# appended last, so a config-supplied value wins. These are the Blink names that
+# relax an origin/CORP check rather than hide automation.
+BANNED_BLINK_FEATURES = {
+    "documentisolationpolicy",
+    "errorcrossoriginresourcepolicy",
+}
+
+
+def normalize_feature(name: str) -> str:
+    return name.strip().lower().replace("-", "").replace("_", "")
+
+
+def unquote_value(value: str) -> str:
+    """Drop one matched pair of surrounding double quotes.
+
+    Playwright spawns Chrome through Node's default quoting and Chromium removes
+    one matched `"..."` pair from a switch value (Playwright relies on this for
+    its own `--host-resolver-rules="..."`). So `--disable-features="SitePerProcess"`
+    reaches Chrome as `SitePerProcess`; comparing the quoted text would let it
+    slip past BANNED_FEATURES.
+    """
+    value = value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1].strip()
+    return value
+
+
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
+
+
+def has_proxy_userinfo(server: str) -> bool:
+    """Whether the URL authority carries `user:pass@`.
+
+    Deliberately not `urlparse`: Python and Chrome's WHATWG/GURL parser disagree.
+    `http:////user:pass@host`, `http:/user:pass@host`, `http:\\/user:pass@host`
+    and `//user:pass@host` all normalize to a credential-bearing URL in the
+    browser, while urlparse sees no userinfo. Cut the scheme, cut at the first
+    delimiter, and look for `@` in what remains.
+    """
+    text = server.strip()
+    match = _SCHEME_RE.match(text)
+    rest = text[match.end():] if match else text
+    authority = re.split(r"[/\\?#]", rest.lstrip("/\\"), 1)[0]
+    return "@" in authority
+
+
+def validate_proxy_server(server: str) -> None:
+    """Reject credentials embedded in proxy.server, on every entry path.
+
+    Patchright 1.64 normalizes the proxy before Chrome sees it and drops the
+    userinfo, so the credentials are not leaked into `--proxy-server`; they are
+    silently discarded and every request then fails authentication. Reject the
+    form so the failure is explicit, and keep credentials in proxy.username /
+    proxy.password (or CLAUDE_EGRESS_PROXY_USER / CLAUDE_EGRESS_PROXY_PASSWORD).
+    """
+    if not isinstance(server, str):
+        raise SystemExit("[fatal] proxy.server must be a string")
+    if has_proxy_userinfo(server):
+        raise SystemExit(
+            "[fatal] proxy.server must not embed credentials; "
+            "set proxy.username and proxy.password instead"
+        )
+
+
+def parse_proxy_url(server: str):
+    """urlparse wrapper: malformed input is a [fatal], never a traceback."""
+    try:
+        return urlparse(server if "://" in server else f"http://{server}")
+    except ValueError as exc:
+        raise SystemExit(f"[fatal] bad proxy.server {server!r}: {exc}")
 
 # Chromium's implicit loopback bypass, restored explicitly because an appended
 # <-loopback> would otherwise cancel all of it.
@@ -136,6 +255,7 @@ def validate_config(cfg: object) -> dict:
         server = proxy.get("server", "")
         if not isinstance(server, str):
             raise SystemExit("[fatal] proxy.server must be a string")
+        validate_proxy_server(server)
         for key in ("username", "password", "bypass"):
             value = proxy.get(key)
             if value is not None and not isinstance(value, str):
@@ -188,7 +308,9 @@ def apply_env_proxy_auth(cfg: dict) -> None:
 def load_config(name: str) -> dict:
     path = find_config(name)
     try:
-        with path.open(encoding="utf-8") as fh:
+        # utf-8-sig tolerates a BOM: Windows PowerShell's `Set-Content -Encoding
+        # utf8` (5.1) and some editors write one, and json.load rejects it.
+        with path.open(encoding="utf-8-sig") as fh:
             cfg = json.load(fh)
     except json.JSONDecodeError as exc:
         raise SystemExit(f"[fatal] invalid JSON in {path}: {exc}")
@@ -249,6 +371,10 @@ def proxy_from_config(cfg: dict) -> dict | None:
     server = (raw.get("server") or "").strip()
     if not server:
         return None
+    # Re-check here, not only in validate_config: --proxy-server is applied
+    # after config validation, and every path that builds a proxy (preflight,
+    # build_kwargs, the probes) goes through this function.
+    validate_proxy_server(server)
     proxy: dict = {"server": server}
     if raw.get("username"):
         proxy["username"] = raw["username"]
@@ -259,7 +385,7 @@ def proxy_from_config(cfg: dict) -> dict | None:
 
 
 def proxy_port(proxy: dict) -> tuple[str, int]:
-    parsed = urlparse(proxy["server"] if "://" in proxy["server"] else f"http://{proxy['server']}")
+    parsed = parse_proxy_url(proxy["server"])
     host = parsed.hostname or "127.0.0.1"
     try:
         port = parsed.port
@@ -285,7 +411,7 @@ def proxy_with_auth(server: str, user: str, password: str) -> str:
     and, for HTTPS, moves it into the CONNECT request. ProxyBasicAuthHandler
     cannot do this: a 407 on CONNECT raises before any 407 handler runs.
     """
-    parsed = urlparse(server if "://" in server else f"http://{server}")
+    parsed = parse_proxy_url(server)
     if not parsed.hostname:
         raise SystemExit(f"[fatal] proxy.server has no host: {server}")
     host = parsed.hostname
@@ -321,6 +447,25 @@ def check_browser_args(cfg: dict) -> None:
     unsafe = [a for a, name in zip(args, names) if name in BANNED_SECURITY_ARGS]
     if unsafe:
         raise SystemExit(f"[fatal] browser_args weaken the sandbox/isolation: {unsafe}")
+    feature_denylists = {
+        "--disable-features": BANNED_FEATURES,
+        "--disable-blink-features": BANNED_BLINK_FEATURES,
+    }
+    for arg, name in zip(args, names):
+        banned = feature_denylists.get(name)
+        if banned is None or "=" not in arg:
+            continue
+        # Chromium strips one matched pair of quotes, and a quoted list
+        # (`--disable-features="A,B"`) must be split after unquoting.
+        values = [
+            unquote_value(item)
+            for item in unquote_value(arg.split("=", 1)[1]).split(",")
+        ]
+        hit = [v for v in values if normalize_feature(v) in banned]
+        if hit:
+            raise SystemExit(
+                f"[fatal] browser_args disable a security feature ({name}): {hit}"
+            )
     bad = [a for a, name in zip(args, names) if name in BANNED_PROXY_ARGS]
     if bad and cfg.get("fail_closed", True):
         raise SystemExit(f"[fatal] browser_args would override the fixed proxy: {bad}")

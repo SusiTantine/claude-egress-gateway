@@ -58,14 +58,106 @@ if ($SshHost -notmatch '^(?!-)[A-Za-z0-9_.@-]+$') {
     throw "Fail-closed: unsafe -SshHost '$SshHost' (allowed: letters, digits, _ . @ -; cannot start with '-')."
 }
 
-# Match complete tokens, not substrings: 'claude-vps' must not match
-# 'claude-vps-evil', and ':7890' must not match ':78901'. The forward must be
-# the value of -L, and the host alias must be the final argument (how Start-Tunnel
-# invokes ssh); this rejects -F path\claude-vps\... and ProxyJump=claude-vps.
-# Accept both '-L value' and '"-L" "value"': the latter is what older versions
-# produced when ConvertTo-ArgLine quoted every token.
-$HostTokenPattern = '(?:^|\s)"?' + [regex]::Escape($SshHost) + '"?\s*$'
-$ForwardPattern   = '(?:^|\s)"?-L"?\s+"?' + [regex]::Escape($Forward) + '"?(\s|$)'
+# The owner check parses the raw command line into arguments and allows only the
+# exact shape Start-Tunnel produces. Substring matching is not enough: it accepts
+# `-L <forward> ... -o ProxyCommand=evil <host>`, which looks right but routes the
+# tunnel somewhere else. Every token must be accounted for.
+$AllowedSshOptionNames = @(
+    'batchmode',
+    'exitonforwardfailure',
+    'connecttimeout',
+    'serveraliveinterval',
+    'serveralivecountmax',
+    'tcpkeepalive'
+)
+
+function Split-CommandLine([string]$line) {
+    # Windows command-line tokenizer for the quoting Start-Tunnel produces
+    # (CommandLineToArgvW-compatible for that subset). Where it differs on
+    # pathological quote/non-ASCII-space input it splits more, and every token
+    # the allowlist accepts is whitespace-free, so the divergence is fail-closed.
+    $tokens = New-Object System.Collections.Generic.List[string]
+    $sb = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    $hasToken = $false
+    $i = 0
+    while ($i -lt $line.Length) {
+        $ch = $line[$i]
+        if ($ch -eq '\' -and $inQuotes) {
+            $j = $i
+            while ($j -lt $line.Length -and $line[$j] -eq '\') { $j++ }
+            $count = $j - $i
+            if ($j -lt $line.Length -and $line[$j] -eq '"') {
+                [void]$sb.Append(('\' * [Math]::Floor($count / 2)))
+                if ($count % 2 -eq 1) { [void]$sb.Append('"'); $j++ }
+                $i = $j
+                continue
+            }
+            [void]$sb.Append(('\' * $count))
+            $i = $j
+            continue
+        }
+        if ($ch -eq '"') {
+            $inQuotes = -not $inQuotes
+            $hasToken = $true
+            $i++
+            continue
+        }
+        if (-not $inQuotes -and [char]::IsWhiteSpace($ch)) {
+            if ($hasToken) {
+                $tokens.Add($sb.ToString())
+                [void]$sb.Clear()
+                $hasToken = $false
+            }
+            $i++
+            continue
+        }
+        [void]$sb.Append($ch)
+        $hasToken = $true
+        $i++
+    }
+    if ($hasToken) { $tokens.Add($sb.ToString()) }
+    return ,$tokens.ToArray()
+}
+
+function Test-TunnelCommandLine([string]$line) {
+    # Accepts only: <ssh.exe> -N -L <Forward> (-o <allowed option>)* <SshHost>
+    $tokens = Split-CommandLine $line
+    if ($tokens.Count -lt 4) { return $false }
+    if ($tokens[0] -ine $SshExe) { return $false }
+    if ($tokens[$tokens.Count - 1] -cne $SshHost) { return $false }
+
+    $hasNoCommand = $false
+    $hasForward = $false
+    $i = 1
+    while ($i -lt $tokens.Count - 1) {
+        $token = $tokens[$i]
+        if ($token -ceq '-N') {
+            if ($hasNoCommand) { return $false }
+            $hasNoCommand = $true
+            $i++
+        } elseif ($token -ceq '-L') {
+            if ($hasForward) { return $false }
+            if ($i + 1 -ge $tokens.Count - 1) { return $false }
+            if ($tokens[$i + 1] -cne $Forward) { return $false }
+            $hasForward = $true
+            $i += 2
+        } elseif ($token -ceq '-o') {
+            if ($i + 1 -ge $tokens.Count - 1) { return $false }
+            $option = $tokens[$i + 1]
+            # One directive only: ssh -o takes a single 'Keyword=value'. A value
+            # containing whitespace could smuggle a second directive past the
+            # name check (e.g. "BatchMode=yes -o ProxyCommand=evil").
+            if ($option -match '\s' -or $option -notmatch '=') { return $false }
+            $name = ($option -split '=', 2)[0].Trim().ToLowerInvariant()
+            if ($AllowedSshOptionNames -notcontains $name) { return $false }
+            $i += 2
+        } else {
+            return $false
+        }
+    }
+    return ($hasNoCommand -and $hasForward)
+}
 
 # Resolve ssh.exe to an absolute path: CreateProcess searches the current
 # directory first, so a planted ssh.exe could otherwise win.
@@ -110,9 +202,10 @@ function Assert-TunnelOwner {
     if (-not $owner.ExecutablePath -or $owner.ExecutablePath -ine $SshExe) {
         throw "Fail-closed: ssh on $LocalPort is '$($owner.ExecutablePath)', not $SshExe. Aborting."
     }
-    if ($owner.CommandLine -notmatch $ForwardPattern -or
-        $owner.CommandLine -notmatch $HostTokenPattern) {
-        throw "Fail-closed: ssh owns $LocalPort but is not the expected forward ($Forward via $SshHost). Aborting."
+    if (-not (Test-TunnelCommandLine $owner.CommandLine)) {
+        throw ("Fail-closed: ssh owns $LocalPort but its arguments are not exactly " +
+               "'-N -L $Forward ... $SshHost' (extra options such as -F, -J, " +
+               "-o ProxyCommand or -o HostName are rejected). Aborting.")
     }
 }
 
@@ -129,26 +222,32 @@ function ConvertTo-ArgLine([string[]]$items) {
     }) -join ' '
 }
 
-# Guard against the serializer and the owner-check regex drifting apart again.
-$argLineSelfTest = ConvertTo-ArgLine @('-N', '-L', $Forward, $SshHost)
-if ($argLineSelfTest -notmatch $ForwardPattern -or
-    $argLineSelfTest -notmatch $HostTokenPattern) {
-    throw 'Internal error: owner-check patterns do not match the launcher command line.'
+# The exact argument vector Start-Tunnel launches. Kept at script scope so the
+# self-test below serializes what is actually spawned, not a shorter sample: a
+# future -o missing from $AllowedSshOptionNames must fail here rather than after
+# ssh is already running.
+$SshArgs = @(
+    '-N',
+    '-L', $Forward,
+    '-o', 'BatchMode=yes',
+    '-o', 'ExitOnForwardFailure=yes',
+    '-o', 'ConnectTimeout=10',
+    '-o', 'ServerAliveInterval=15',
+    '-o', 'ServerAliveCountMax=4',
+    '-o', 'TCPKeepAlive=yes',
+    $SshHost
+)
+
+# Guard against the serializer and the owner check drifting apart again. The
+# image path is quoted the way Win32 reports it in Win32_Process.CommandLine, so
+# an ssh.exe under "C:\Program Files\..." still tokenizes as a single token.
+$argLineSelfTest = '"' + $SshExe + '" ' + (ConvertTo-ArgLine $SshArgs)
+if (-not (Test-TunnelCommandLine $argLineSelfTest)) {
+    throw 'Internal error: the owner check does not accept the launcher command line.'
 }
 
 function Start-Tunnel {
-    $sshArgs = @(
-        '-N',
-        '-L', $Forward,
-        '-o', 'BatchMode=yes',
-        '-o', 'ExitOnForwardFailure=yes',
-        '-o', 'ConnectTimeout=10',
-        '-o', 'ServerAliveInterval=15',
-        '-o', 'ServerAliveCountMax=4',
-        '-o', 'TCPKeepAlive=yes',
-        $SshHost
-    )
-    Start-Process -FilePath $SshExe -WindowStyle Hidden -ArgumentList (ConvertTo-ArgLine $sshArgs)
+    Start-Process -FilePath $SshExe -WindowStyle Hidden -ArgumentList (ConvertTo-ArgLine $SshArgs)
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 500
         if (Test-Port $LocalPort) { return $true }
@@ -268,7 +367,9 @@ if ($Web) {
         # The launcher applies its own expected_ip check before opening Chrome.
         # Pass the port this script actually verified; config.local.json must not
         # be able to point the browser at a different proxy.
-        & $py $launch --config config.local.json --profile claude `
+        # -u: keep launch.py's progress lines visible when this script's output
+        # is redirected; otherwise they sit in Python's block buffer until exit.
+        & $py -u $launch --config config.local.json --profile claude `
             --expected-ip $ExpectedIp --proxy-server $ProxyHostPort
         $code = $LASTEXITCODE
     } finally {

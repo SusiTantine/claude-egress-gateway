@@ -39,10 +39,12 @@ if ($p) {
 | 检查 | 判据 | 备注 |
 |---|---|---|
 | 本地端口 | `127.0.0.1:7891` 处于 Listen | |
-| **端口属主** | 监听进程必须是绝对路径的系统 `ssh.exe`，`-L` 值与期望转发完全一致，且主机别名是最后一个参数；识别不到属主同样中止 | 只判断"有人在听"是不够的；`-AllowUnknownOwner` 是显式例外 |
+| **端口属主** | 监听进程必须是绝对路径的系统 `ssh.exe`，命令行解析后**只允许** `-N -L <期望转发> (-o <白名单选项>)* <主机别名>`；任何多余参数（`-F`、`-J`、`-D`、`-R`、`-o ProxyCommand`、`-o HostName`、`-o IdentityFile`、`-o PermitLocalCommand` 等）一律拒绝；识别不到属主同样中止 | 只判断"有人在听"是不够的；子串匹配也不够（`-o ProxyCommand=evil` 会混过去），所以按参数 token 逐个校验；`-AllowUnknownOwner` 是显式例外。该检查只覆盖 argv：ssh 仍会读取 `~/.ssh/config`（含 `Include`、`Match exec`）和环境变量，能改写它们的人已拥有你的用户权限 |
 | 出口 IP | 经代理测到的 IP **必须等于** `expected_ip` | 未配置时拒绝启动（`-CheckOnly` + `-AllowUnpinned` 除外） |
 | API 可达 | `api.anthropic.com` 返回任意 HTTP 状态 | `000` 视为失败 |
 | 浏览器侧 | 代理端口可达，且经代理测到的出口 IP 等于 `expected_ip`；Chrome 启动后再由 **Chrome 自己**访问 IP 回显服务复核一次 | 启动前检查在 Chrome 创建之前执行；启动后复核能发现企业策略/扩展对 `--proxy-server` 的覆盖；`fail_closed: false` 时都跳过 |
+
+白名单内的 `-o` 只有六项：`BatchMode`、`ExitOnForwardFailure`、`ConnectTimeout`、`ServerAliveInterval`、`ServerAliveCountMax`、`TCPKeepAlive`，且每个 `-o` 只能带一个不含空白、必须含 `=` 的 `Keyword=value`（`"BatchMode=yes -o ProxyCommand=evil"` 这类夹带会被拒绝）。
 
 为什么"端口属主"这一条必须有：如果 `7891` 上恰好是别的代理（例如你把 Clash 的混合端口设成了 7891），只看端口会让脚本**跳过建隧道**，直接把它当隧道用。出口 IP 校验能兜住大部分情况，但它依赖"那个代理确实能连出去"，而一个回环上的 MITM 代理完全可以对 `ipwho.is` 特判、返回你期望的 IP。
 
@@ -110,7 +112,7 @@ bypass = localhost,*.localhost,localhost.localdomain,ip6-localhost,ip6-loopback,
 
 可行加固（按需，会增加配置复杂度）：
 
-1. sing-box inbound 配 `users`（随机用户名/密码），`config.local.json` 填 `proxy.username/password`。CLI 侧用 `-ProxyUser` / `-ProxyPassword`（或环境变量 `CLAUDE_EGRESS_PROXY_USER` / `CLAUDE_EGRESS_PROXY_PASSWORD`）传入。编排脚本把凭据 URL 编码后放进 `$ProxyUrl`，用于预检和 `HTTPS_PROXY`；只有在 `-Web` 分支才把**原始值**临时放进子进程环境变量，`launch.py` 再自行编码，浏览器退出后恢复原值。CLI 分支不会把这两个变量传给 `claude`。浏览器侧 `launch.py` 把凭据嵌入代理 URL 交给 `ProxyHandler`：urllib 会据此生成 `Proxy-Authorization`，HTTPS 时放进 `CONNECT` 请求。不要改用 `ProxyBasicAuthHandler`——Python 3.12 在 `CONNECT` 收到 407 时会直接抛 `OSError`，407 处理器根本不会被调用。注意 `curl -x` 的代理 URL 会出现在进程命令行里，同一用户下的其他进程可以读到；不需要认证时就不要开 `users`。
+1. sing-box inbound 配 `users`（随机用户名/密码），`config.local.json` 填 `proxy.username/password`。CLI 侧用 `-ProxyUser` / `-ProxyPassword`（或环境变量 `CLAUDE_EGRESS_PROXY_USER` / `CLAUDE_EGRESS_PROXY_PASSWORD`）传入。编排脚本把凭据 URL 编码后放进 `$ProxyUrl`，用于预检和 `HTTPS_PROXY`；只有在 `-Web` 分支才把**原始值**临时放进子进程环境变量，`launch.py` 再自行编码，浏览器退出后恢复原值。CLI 分支不会把这两个变量传给 `claude`。浏览器侧 `launch.py` 把凭据嵌入代理 URL 交给 `ProxyHandler`：urllib 会据此生成 `Proxy-Authorization`，HTTPS 时放进 `CONNECT` 请求。不要改用 `ProxyBasicAuthHandler`——Python 3.12 在 `CONNECT` 收到 407 时会直接抛 `OSError`，407 处理器根本不会被调用。注意 `curl -x` 的代理 URL、以及编排脚本的 `-ProxyUser` / `-ProxyPassword` 参数，都会出现在进程命令行里，同一用户下的其他进程可以读到；不想留痕就改用环境变量（环境变量同样不是秘密，只是不进 argv）；不需要认证时就不要开 `users`。
 2. sshd 限制转发目标：
    ```
    AllowTcpForwarding local
@@ -123,7 +125,7 @@ bypass = localhost,*.localhost,localhost.localdomain,ip6-localhost,ip6-loopback,
    sudo nft add table inet egress
    sudo nft add chain inet egress out '{ type filter hook output priority 0; }'
    sudo nft add rule inet egress out meta skuid sing-box ip daddr '{ 0.0.0.0/8, 127.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 192.0.0.0/24, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 }' reject
-   sudo nft add rule inet egress out meta skuid sing-box ip6 daddr '{ ::1/128, fc00::/7, fe80::/10, ::ffff:0:0/96 }' reject
+   sudo nft add rule inet egress out meta skuid sing-box ip6 daddr '{ ::1/128, fc00::/7, fe80::/10, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 2002::/16 }' reject
    ```
 
    这条规则比 `route.rules` 更靠底层：它不依赖 sing-box 的解析路径，即使 `resolve` 被删掉或解析失败，任意域名解析到私网地址也都会被拦下。两者叠加，而不是二选一。
@@ -133,9 +135,18 @@ bypass = localhost,*.localhost,localhost.localdomain,ip6-localhost,ip6-loopback,
 
 ## 8. 浏览器沙箱与 profile 权限
 
-- 不传 `chromium_sandbox` 时，Playwright 会加 `--no-sandbox`：渲染器失陷即用户级代码执行。示例配置显式设置 `chromium_sandbox: true`；`launch.py` 默认也是 `true`，并且**拒绝** `config.local.json` 里的 `false`——否则一个配置值就能绕过 `browser_args` 的 `--no-sandbox` 黑名单。需要关闭沙箱只能改代码，属于明确的维护者决定，不是运行时可选项。`browser_args` 里出现 `--no-sandbox`、`--disable-web-security`、`--remote-debugging-port`、`--remote-debugging-address`、`--remote-debugging-pipe`、`--host-resolver-rules`、`--user-data-dir` 等开关时直接拒绝启动。比较前会按 Chromium 的规则归一化：去掉前导 `-`/`--`/`/`、忽略大小写、去掉首尾空白，所以 `/proxy-server=...` 或 ` -Proxy-Server=...` 同样会被拦下。可在启动后用
+- 不传 `chromium_sandbox` 时，Playwright 会加 `--no-sandbox`：渲染器失陷即用户级代码执行。示例配置显式设置 `chromium_sandbox: true`；`launch.py` 默认也是 `true`，并且**拒绝** `config.local.json` 里的 `false`——否则一个配置值就能绕过 `browser_args` 的 `--no-sandbox` 黑名单。需要关闭沙箱只能改代码，属于明确的维护者决定，不是运行时可选项。`browser_args` 里出现下列开关时直接拒绝启动，按组：
+  - 沙箱/进程隔离：`--no-sandbox`、`--disable-setuid-sandbox`、`--disable-gpu-sandbox`、`--single-process`、`--in-process-gpu`、`--no-zygote`、`--disable-site-isolation-trials`
+  - TLS / 混合内容：`--ignore-certificate-errors`、`--ignore-certificate-errors-spki-list`、`--ignore-ssl-errors`、`--allow-running-insecure-content`、`--allow-insecure-localhost`、`--ssl-version-min`、`--ssl-version-max`、`--cipher-suite-blacklist`
+  - 同源策略：`--disable-web-security`、`--allow-file-access-from-files`
+  - 代码注入：`--load-extension`、`--load-component-extension`、`--disable-extensions-except`、`--extensions-on-chrome-urls`
+  - 调试/自省：`--remote-debugging-port`、`--remote-debugging-address`、`--remote-debugging-pipe`、`--remote-allow-origins`
+  - 网络路径：`--host-resolver-rules`、`--user-data-dir`
+
+  `--disable-features`（以及 Blink 层的 `--disable-blink-features`）不整条禁用——正常用户会用它关掉 `Translate` 之类，Patchright 自己也会传 `--disable-blink-features=AutomationControlled`——而是**检查取值**：`IsolateOrigins`、`IsolateOriginsForTesting`、`OriginKeyedProcessesByDefault`、`site-per-process`、`StrictOriginIsolation`、`CrossOriginOpenerPolicy`、`CrossOriginEmbedderPolicy`、`DocumentIsolationPolicy`、`LocalNetworkAccessChecks`、`SandboxedIframesAreCrossOrigin`，以及 Blink 的 `DocumentIsolationPolicy`、`ErrorCrossOriginResourcePolicy`，一旦出现就拒绝。为避免拼写变体漏网，比较前会做**比 Chromium 更宽**的归一化：忽略大小写、去掉特性名里的 `-`/`_`，并先脱掉一层成对的英文双引号——Chromium 会剥掉开关值最外层的一对引号（Playwright 自己的 `--host-resolver-rules="..."` 就依赖这个行为），所以 `--disable-features="SitePerProcess"` 与不带引号等价，同样会被拦下。代价是极少数拼写变体会被误拦，方向是 fail-closed。可在启动后用
   `Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Select-Object CommandLine`
   确认参数里没有 `--no-sandbox`。
+- `proxy.server` **不接受内嵌凭据**（`http://user:pass@host:port`）。Patchright 1.64 在把代理交给 Chrome 之前会归一化，只保留 `协议//主机`，所以凭据**不会**出现在 `--proxy-server` 里——但会被静默丢弃，之后每个请求都认证失败。启动器因此在配置校验和 `--proxy-server` 覆盖之后各查一次，直接报 `[fatal]`，免得你把它当成网络问题。判断不依赖 Python 的 `urlparse`（它与浏览器的 WHATWG 解析在 `http:////user:pass@host`、`http:/user:pass@host`、`//user:pass@host` 等写法上不一致），而是按文本切出 authority 再找 `@`。凭据应写在 `proxy.username` / `proxy.password`，或由编排脚本通过 `CLAUDE_EGRESS_PROXY_USER` / `CLAUDE_EGRESS_PROXY_PASSWORD` 传入（这两条路径不进 argv）。
 - 持久化 profile 里有登录 cookie。如果仓库放在 `E:\...` 这类继承 `Authenticated Users:(M)` 的目录，**本机其他已认证用户可以直接改写 `launch.py`**，等你下次运行时以你的身份执行。最省事的做法是把**整个仓库**放到只有你可写的目录，并收紧 ACL：
 
   ```powershell
